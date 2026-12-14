@@ -42,6 +42,7 @@
   <label>עובי הקו: <input type="range" id="width" min="1" max="8" step="1"></label>
   <label><input type="checkbox" id="mirror"> תצוגת מראה במצלמה הקדמית</label>
   <div>במצב "קו קבוע" אפשר לגרור את הקו באצבע, או להזיז בחיצים ימינה/שמאלה.</div>
+  <div id="speed" style="font-size:14px;color:#ccc;margin-top:8px"></div>
   <div id="ver">גרסה __BUILD__</div>
   <button id="closeSet" style="margin-top:8px">סגור</button>
 </div>
@@ -109,20 +110,36 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 // ---------- face model ----------
 let landmarker = null, modelState = 'loading', autoFallback = false;
+const info = { delegate: '', source: '' };
+// local files first; if they are blocked (e.g. by a filter), the same files from their public sources
+const SOURCES = [
+  { name: 'מקומי', wasm: () => new URL('./lib/wasm', location.href).href,
+    model: () => new URL('./models/face_landmarker.task', location.href).href },
+  { name: 'רשת', wasm: () => 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
+    model: () => 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task' }
+];
 async function loadModel(){
-  try {
-    const { FaceLandmarker, FilesetResolver } = await import('./lib/vision_bundle.mjs');
-    const fileset = await FilesetResolver.forVisionTasks(new URL('./lib/wasm', location.href).href);
-    const opts = d => ({ baseOptions: { modelAssetPath: new URL('./models/face_landmarker.task', location.href).href, delegate: d },
-                         runningMode: 'VIDEO', numFaces: 1 });
-    try { landmarker = await FaceLandmarker.createFromOptions(fileset, opts('GPU')); }
-    catch(e){ landmarker = await FaceLandmarker.createFromOptions(fileset, opts('CPU')); }
-    modelState = 'ready';
-    if (S.mode === 'auto') hint('', 0);
-  } catch(e){
-    console.error(e); modelState = 'failed';
-    goFixed('הזיהוי האוטומטי לא נתמך במכשיר הזה – מוצג קו קבוע');
+  let lib;
+  try { lib = await import('./lib/vision_bundle.mjs'); }
+  catch(e){
+    try { lib = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs'); }
+    catch(e2){ console.error(e, e2); modelState = 'failed'; goFixed('הזיהוי האוטומטי לא נתמך במכשיר הזה – מוצג קו קבוע'); return; }
   }
+  const { FaceLandmarker, FilesetResolver } = lib;
+  for (const src of SOURCES){
+    try {
+      const fileset = await FilesetResolver.forVisionTasks(src.wasm());
+      const opts = d => ({ baseOptions: { modelAssetPath: src.model(), delegate: d }, runningMode: 'VIDEO', numFaces: 1 });
+      try { landmarker = await FaceLandmarker.createFromOptions(fileset, opts('GPU')); info.delegate = 'GPU'; }
+      catch(e){ landmarker = await FaceLandmarker.createFromOptions(fileset, opts('CPU')); info.delegate = 'CPU'; }
+      info.source = src.name; modelState = 'ready';
+      perf.length = 0; perfStart = performance.now();
+      if (S.mode === 'auto') hint('', 0);
+      return;
+    } catch(e){ console.error('model source failed: ' + src.name, e); }
+  }
+  modelState = 'failed';
+  goFixed('הזיהוי האוטומטי לא נתמך במכשיר הזה – מוצג קו קבוע');
 }
 function goFixed(reason){
   if (S.mode !== 'fixed'){ S.mode = 'fixed'; autoFallback = true; }
@@ -178,6 +195,16 @@ document.addEventListener('keydown', e => {
 // ---------- main loop ----------
 let F = null, Ftime = 0, lastVideoTime = -1;
 const perf = []; let perfStart = performance.now();
+let detCount = 0, rate = 0, rateT = performance.now();
+const DET_W = 320;
+const det = document.createElement('canvas'), dctx = det.getContext('2d');
+// blend with the previous result so the line does not jump between checks
+function smooth(prev, cur){
+  if (!prev || prev.pts.length !== cur.pts.length) return cur;
+  const k = 0.5, m = (p, q) => p + (q - p)*k;
+  return { a: m(prev.a, cur.a), b: m(prev.b, cur.b), c: m(prev.c, cur.c),
+           pts: cur.pts.map((p, i) => ({ x: m(prev.pts[i].x, p.x), y: m(prev.pts[i].y, p.y), z: m(prev.pts[i].z, p.z) })) };
+}
 function layout(){
   const cw = cv.width, ch = cv.height, s = Math.max(cw/VW, ch/VH);
   return { cw, ch, s, ox: (cw - VW*s)/2, oy: (ch - VH*s)/2 };
@@ -196,17 +223,30 @@ function loop(){
 
   if (S.mode === 'auto' && landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime){
     lastVideoTime = video.currentTime;
+    // detect on a small copy of the frame: much faster, and the line barely changes
+    const dw = DET_W, dh = Math.round(DET_W * VH / VW);
+    if (det.width !== dw || det.height !== dh){ det.width = dw; det.height = dh; }
+    dctx.drawImage(video, 0, 0, dw, dh);
     const t0 = performance.now();
     let res = null;
-    try { res = landmarker.detectForVideo(video, t0); } catch(e){ console.error(e); }
-    perf.push(performance.now() - t0); if (perf.length > 30) perf.shift();
+    try { res = landmarker.detectForVideo(det, t0); } catch(e){ console.error(e); }
+    const dt = performance.now() - t0;
+    perf.push(dt); if (perf.length > 30) perf.shift();
+    detCount++;
     const face = res && res.faceLandmarks && res.faceLandmarks[0];
-    if (face){ const f = fitFace(face); if (f){ F = f; Ftime = now; } }
-    // too slow for this device → fixed line
-    if (now - perfStart > 4000 && perf.length >= 20){
+    if (face){ const f = fitFace(face); if (f){ F = smooth(F && now - Ftime < 500 ? F : null, f); Ftime = now; } }
+    // far too slow for this device (under ~2 checks a second) → fixed line
+    if (now - perfStart > 5000 && perf.length >= 15){
       const avg = perf.reduce((p,q)=>p+q,0) / perf.length;
-      if (avg > 250) goFixed('המכשיר איטי מדי לזיהוי – מוצג קו קבוע');
+      if (avg > 500) goFixed('המכשיר איטי מדי לזיהוי – מוצג קו קבוע');
     }
+  }
+  if (now - rateT > 1000){
+    rate = detCount * 1000 / (now - rateT); detCount = 0; rateT = now;
+    const avg = perf.length ? perf.reduce((p,q)=>p+q,0) / perf.length : 0;
+    $('speed').textContent = modelState === 'ready'
+      ? `מהירות זיהוי: ${rate.toFixed(1)} בדיקות בשנייה (${Math.round(avg)} אלפיות לבדיקה) · ${info.delegate === 'GPU' ? 'מעבד גרפי' : 'מעבד רגיל'} · קבצים: ${info.source}`
+      : (modelState === 'failed' ? 'הזיהוי לא נטען' : 'טוען את הזיהוי...');
   }
 
   ctx.strokeStyle = S.color; ctx.lineWidth = S.width * dpr * 1.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
