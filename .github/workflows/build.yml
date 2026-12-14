@@ -1,0 +1,78 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch MediaPipe and face model
+        run: bash scripts/fetch-libs.sh
+
+      - name: Stamp build number
+        run: sed -i "s/__BUILD__/${{ github.run_number }}/g" web/index.html web/sw.js
+
+      - name: Upload web app for Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Copy web app into the Android assets
+        run: |
+          rm -rf android/app/src/main/assets/www
+          mkdir -p android/app/src/main/assets
+          cp -r web android/app/src/main/assets/www
+          rm -f android/app/src/main/assets/www/sw.js
+
+      - name: Build APK
+        run: gradle -p android assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk bein-einecha.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bein-einecha-apk
+          path: bein-einecha.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: בין עיניך 1.0.${{ github.run_number }}
+          body: "להורדה: bein-einecha.apk"
+          files: bein-einecha.apk
+          make_latest: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

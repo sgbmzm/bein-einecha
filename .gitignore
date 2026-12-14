@@ -1,0 +1,11 @@
+# downloaded by scripts/fetch-libs.sh
+web/lib/
+web/models/
+
+# Android build output
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/www/
+*.apk

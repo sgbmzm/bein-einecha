@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<title>בין עיניך</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,Arial,sans-serif;overflow:hidden}
+  #cv{position:fixed;inset:0;width:100vw;height:100vh;touch-action:none}
+  #bar{position:fixed;top:0;left:0;right:0;display:flex;flex-wrap:wrap;gap:6px;padding:8px;z-index:2;transition:opacity .4s}
+  #bar.hidden{opacity:0;pointer-events:none}
+  button{font-size:16px;padding:8px 12px;border-radius:10px;border:1px solid #555;background:rgba(0,0,0,.65);color:#fff}
+  button:focus{outline:3px solid #ff2a2a}
+  #hint{position:fixed;bottom:16px;left:8px;right:8px;text-align:center;font-size:18px;font-weight:bold;text-shadow:0 0 6px #000,0 0 6px #000;pointer-events:none;z-index:2}
+  #panel{position:fixed;top:60px;left:8px;right:8px;max-width:420px;margin:auto;background:rgba(20,20,20,.96);border:1px solid #444;border-radius:12px;padding:12px 16px;z-index:3;display:none}
+  #panel.open{display:block}
+  #panel label{display:block;margin:12px 0;font-size:16px}
+  #panel select,#panel input{font-size:16px}
+  #ver{color:#888;font-size:13px;margin-top:8px}
+  #startBtn{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);font-size:22px;padding:14px 24px;z-index:4;display:none;background:#2d6cdf;border:0}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="bar">
+  <button id="setBtn">הגדרות</button>
+  <button id="modeBtn">קו קבוע</button>
+  <button id="camBtn">החלף מצלמה</button>
+</div>
+<div id="panel">
+  <label>צבע הקו:
+    <select id="color">
+      <option value="#ff2a2a">אדום</option>
+      <option value="#ffffff">לבן</option>
+      <option value="#ffd400">צהוב</option>
+      <option value="#2bd65a">ירוק</option>
+    </select>
+  </label>
+  <label>עובי הקו: <input type="range" id="width" min="1" max="8" step="1"></label>
+  <label><input type="checkbox" id="mirror"> תצוגת מראה במצלמה הקדמית</label>
+  <div>במצב "קו קבוע" אפשר לגרור את הקו באצבע, או להזיז בחיצים ימינה/שמאלה.</div>
+  <div id="ver">גרסה __BUILD__</div>
+  <button id="closeSet" style="margin-top:8px">סגור</button>
+</div>
+<div id="hint"></div>
+<button id="startBtn">הפעל מצלמה</button>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+const hintEl = $('hint'), barEl = $('bar');
+
+// ---------- settings ----------
+const S = { color: '#ff2a2a', width: 3, mirror: true, mode: 'auto', fixedX: 0.5, facing: 'user' };
+try { Object.assign(S, JSON.parse(localStorage.getItem('beinEinecha') || '{}')); } catch(e){}
+const save = () => { try { localStorage.setItem('beinEinecha', JSON.stringify(S)); } catch(e){} };
+$('color').value = S.color; $('width').value = S.width; $('mirror').checked = S.mirror;
+$('color').onchange = e => { S.color = e.target.value; save(); };
+$('width').oninput = e => { S.width = +e.target.value; save(); };
+$('mirror').onchange = e => { S.mirror = e.target.checked; save(); };
+$('setBtn').onclick = () => $('panel').classList.toggle('open');
+$('closeSet').onclick = () => $('panel').classList.remove('open');
+
+let hintTimer = null;
+function hint(text, ms){ hintEl.textContent = text || ''; clearTimeout(hintTimer); if (ms) hintTimer = setTimeout(() => { hintEl.textContent = ''; }, ms); }
+
+// ---------- toolbar auto-hide ----------
+let barTimer = null;
+function showBar(){ barEl.classList.remove('hidden'); clearTimeout(barTimer); barTimer = setTimeout(() => { if (!$('panel').classList.contains('open')) barEl.classList.add('hidden'); }, 5000); }
+showBar();
+
+// ---------- canvas ----------
+let dpr = 1;
+function resize(){ dpr = Math.min(2, window.devicePixelRatio || 1); cv.width = Math.round(innerWidth*dpr); cv.height = Math.round(innerHeight*dpr); }
+addEventListener('resize', resize); resize();
+
+// ---------- camera ----------
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true; video.autoplay = true;
+let stream = null, VW = 640, VH = 480;
+const isMirror = () => S.facing === 'user' && S.mirror;
+async function startCamera(){
+  $('startBtn').style.display = 'none';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    hint('הדפדפן לא מאפשר גישה למצלמה. צריך לפתוח את הדף מכתובת https.'); return false;
+  }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode: S.facing, width:{ideal:640}, height:{ideal:480} } });
+  } catch(e){
+    hint('אין גישה למצלמה (' + e.name + '). אשר הרשאת מצלמה ולחץ "הפעל מצלמה".');
+    $('startBtn').style.display = 'block'; return false;
+  }
+  video.srcObject = stream;
+  try { await video.play(); } catch(e){}
+  VW = video.videoWidth || 640; VH = video.videoHeight || 480;
+  return true;
+}
+$('startBtn').onclick = () => startCamera();
+$('camBtn').onclick = async () => { S.facing = S.facing === 'user' ? 'environment' : 'user'; save(); F = null; await startCamera(); };
+
+// keep the screen on
+let wakeLock = null;
+async function keepAwake(){ try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch(e){} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+
+// ---------- face model ----------
+let landmarker = null, modelState = 'loading', autoFallback = false;
+async function loadModel(){
+  try {
+    const { FaceLandmarker, FilesetResolver } = await import('./lib/vision_bundle.mjs');
+    const fileset = await FilesetResolver.forVisionTasks(new URL('./lib/wasm', location.href).href);
+    const opts = d => ({ baseOptions: { modelAssetPath: new URL('./models/face_landmarker.task', location.href).href, delegate: d },
+                         runningMode: 'VIDEO', numFaces: 1 });
+    try { landmarker = await FaceLandmarker.createFromOptions(fileset, opts('GPU')); }
+    catch(e){ landmarker = await FaceLandmarker.createFromOptions(fileset, opts('CPU')); }
+    modelState = 'ready';
+    if (S.mode === 'auto') hint('', 0);
+  } catch(e){
+    console.error(e); modelState = 'failed';
+    goFixed('הזיהוי האוטומטי לא נתמך במכשיר הזה – מוצג קו קבוע');
+  }
+}
+function goFixed(reason){
+  if (S.mode !== 'fixed'){ S.mode = 'fixed'; autoFallback = true; }
+  updateModeBtn(); hint(reason, 7000);
+}
+function updateModeBtn(){ $('modeBtn').textContent = S.mode === 'auto' ? 'קו קבוע' : 'קו אוטומטי'; }
+$('modeBtn').onclick = () => {
+  if (S.mode === 'auto'){ S.mode = 'fixed'; hint('קו קבוע – גרור את הקו או הזז בחיצים', 4000); }
+  else {
+    if (modelState === 'failed'){ hint('הזיהוי האוטומטי לא נתמך במכשיר הזה', 4000); return; }
+    S.mode = 'auto'; perf.length = 0; perfStart = performance.now();
+  }
+  autoFallback = false; save(); updateModeBtn();
+};
+updateModeBtn();
+
+// ---------- 3D symmetry plane of the face ----------
+const MID_IDX = [10,151,9,8,168,6,197,195,5,4,1,0,17,152];   // forehead to chin
+function solve3(A, v){
+  const det = m => m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+  const D = det(A); if (Math.abs(D) < 1e-9) return null;
+  return [0,1,2].map(c => det(A.map((row,r) => row.map((x,k) => k === c ? v[r] : x))) / D);
+}
+// plane x = a*y + c*z + b, in video pixels (z scaled like x)
+function fitFace(lm){
+  const pts = MID_IDX.map(i => ({ x: lm[i].x*VW, y: lm[i].y*VH, z: lm[i].z*VW }));
+  let Syy=0,Syz=0,Sy=0,Szz=0,Sz=0,Sxy=0,Sxz=0,Sx=0; const n = pts.length;
+  for (const p of pts){ Syy+=p.y*p.y; Syz+=p.y*p.z; Sy+=p.y; Szz+=p.z*p.z; Sz+=p.z; Sxy+=p.x*p.y; Sxz+=p.x*p.z; Sx+=p.x; }
+  const s = solve3([[Syy,Syz,Sy],[Syz,Szz,Sz],[Sy,Sz,n]], [Sxy,Sxz,Sx]);
+  if (!s) return null;
+  return { a: s[0], c: s[1], b: s[2], pts };
+}
+const planeX = (F, y, z) => F.a*y + F.c*z + F.b;
+
+// ---------- fixed line: drag and keys ----------
+let dragging = false;
+cv.addEventListener('pointerdown', e => {
+  showBar();
+  if (S.mode !== 'fixed') return;
+  const x = e.clientX / innerWidth;
+  if (Math.abs(x - S.fixedX) < 0.08){ dragging = true; cv.setPointerCapture(e.pointerId); }
+});
+cv.addEventListener('pointermove', e => { if (dragging){ S.fixedX = Math.min(0.98, Math.max(0.02, e.clientX / innerWidth)); } });
+cv.addEventListener('pointerup', () => { if (dragging){ dragging = false; save(); } });
+document.addEventListener('keydown', e => {
+  showBar();
+  if (S.mode !== 'fixed') return;
+  const step = e.shiftKey ? 0.01 : 0.002;
+  if (e.key === 'ArrowLeft'){ S.fixedX = Math.max(0.02, S.fixedX - step); save(); e.preventDefault(); }
+  if (e.key === 'ArrowRight'){ S.fixedX = Math.min(0.98, S.fixedX + step); save(); e.preventDefault(); }
+});
+
+// ---------- main loop ----------
+let F = null, Ftime = 0, lastVideoTime = -1;
+const perf = []; let perfStart = performance.now();
+function layout(){
+  const cw = cv.width, ch = cv.height, s = Math.max(cw/VW, ch/VH);
+  return { cw, ch, s, ox: (cw - VW*s)/2, oy: (ch - VH*s)/2 };
+}
+function loop(){
+  requestAnimationFrame(loop);
+  const L = layout();
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, L.cw, L.ch);
+  if (video.readyState >= 2){
+    ctx.save();
+    if (isMirror()){ ctx.translate(L.cw, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(video, L.ox, L.oy, VW*L.s, VH*L.s);
+    ctx.restore();
+  }
+  const now = performance.now();
+
+  if (S.mode === 'auto' && landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime){
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    let res = null;
+    try { res = landmarker.detectForVideo(video, t0); } catch(e){ console.error(e); }
+    perf.push(performance.now() - t0); if (perf.length > 30) perf.shift();
+    const face = res && res.faceLandmarks && res.faceLandmarks[0];
+    if (face){ const f = fitFace(face); if (f){ F = f; Ftime = now; } }
+    // too slow for this device → fixed line
+    if (now - perfStart > 4000 && perf.length >= 20){
+      const avg = perf.reduce((p,q)=>p+q,0) / perf.length;
+      if (avg > 250) goFixed('המכשיר איטי מדי לזיהוי – מוצג קו קבוע');
+    }
+  }
+
+  ctx.strokeStyle = S.color; ctx.lineWidth = S.width * dpr * 1.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  if (S.mode === 'fixed'){
+    const x = S.fixedX * L.cw;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, L.ch); ctx.stroke();
+  } else if (F && now - Ftime < 1000){
+    const tx = x => { const X = L.ox + x*L.s; return isMirror() ? L.cw - X : X; };
+    const ty = y => L.oy + y*L.s;
+    const top = F.pts[0], bot = F.pts[F.pts.length-1];
+    const yTop = -L.oy / L.s, yBot = (L.ch - L.oy) / L.s;   // edges of the screen in video pixels
+    ctx.beginPath();
+    ctx.moveTo(tx(planeX(F, yTop, top.z)), ty(yTop));
+    for (const p of F.pts) ctx.lineTo(tx(planeX(F, p.y, p.z)), ty(p.y));
+    ctx.lineTo(tx(planeX(F, yBot, bot.z)), ty(yBot));
+    ctx.stroke();
+    if (hintEl.textContent.startsWith('הפנים')) hint('');
+  } else if (S.mode === 'auto'){
+    if (modelState === 'loading') hint('טוען את הזיהוי...');
+    else if (modelState === 'ready' && video.readyState >= 2) hint('הפנים לא מזוהות – הסתכל למצלמה');
+  }
+}
+
+// ---------- start ----------
+(async () => {
+  if ('serviceWorker' in navigator && location.protocol === 'https:' && location.hostname !== 'appassets.androidplatform.net'){
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  keepAwake();
+  requestAnimationFrame(loop);
+  const camOk = startCamera();
+  if (S.mode === 'auto') hint('טוען את הזיהוי...');
+  await loadModel();
+  await camOk;
+})();
+</script>
+</body>
+</html>
