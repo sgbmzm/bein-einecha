@@ -3,6 +3,10 @@ name: build
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'experiments/**'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:

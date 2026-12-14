@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>בדיקת אמצע תפילין של ראש</title>
+<style>
+  body{margin:0;font-family:system-ui,Arial,sans-serif;background:#111;color:#eee}
+  header{padding:8px 12px;background:#1d1d1d;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  button,select,input{font-size:16px}
+  button{padding:8px 14px;border-radius:8px;border:0;background:#2d6cdf;color:#fff;cursor:pointer}
+  button.sec{background:#444}
+  #stage{position:relative;max-width:900px;margin:0 auto}
+  canvas{width:100%;display:block;background:#000;touch-action:none}
+  #arrow{position:absolute;top:6%;left:0;right:0;text-align:center;font-size:20vmin;line-height:1;font-weight:bold;pointer-events:none;text-shadow:0 0 10px #000}
+  #msg{position:absolute;bottom:4%;left:0;right:0;text-align:center;font-size:6vmin;font-weight:bold;pointer-events:none;text-shadow:0 0 6px #000,0 0 6px #000}
+  #pose{position:absolute;top:6px;right:8px;font-size:14px;background:rgba(0,0,0,.55);padding:3px 8px;border-radius:6px;pointer-events:none}
+  #status{padding:6px 12px;font-size:14px;color:#aaa;max-width:900px;margin:0 auto}
+  details{padding:6px 12px;max-width:900px;margin:0 auto}
+  details label{display:block;margin:6px 0}
+  input[type=number]{width:70px}
+  textarea{width:100%;height:160px;direction:ltr;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <button id="startBtn">הפעל מצלמה</button>
+  <button id="calibBtn" class="sec" disabled>סימון ידני</button>
+  <button id="autoBtn" class="sec" disabled>חזור לזיהוי אוטומטי</button>
+  <select id="camSel" style="display:none"></select>
+  <button id="diagBtn" class="sec">העתק נתוני אבחון</button>
+</header>
+<div id="stage">
+  <canvas id="cv" width="640" height="480"></canvas>
+  <div id="pose"></div>
+  <div id="arrow"></div>
+  <div id="msg"></div>
+</div>
+<div id="status">גרסה 0.3 · לחץ "הפעל מצלמה".</div>
+<details>
+  <summary>הגדרות</summary>
+  <label>רוחב הבית (מ"מ): <input type="number" id="boxMM" min="10" max="60" step="1"></label>
+  <label>טווח "עצור" (מ"מ, לפי מה שתברר): <input type="number" id="tol" min="0.5" max="10" step="0.5"></label>
+  <label>סיבוב ראש מקסימלי למדידה (מעלות): <input type="number" id="yawTol" min="3" max="30" step="1"></label>
+  <label>עומק הבית לפני קצה המצח (ס"מ, 0 = באותו עומק): <input type="number" id="depthCm" min="-3" max="5" step="0.5"></label>
+  <label><input type="checkbox" id="mirror"> תצוגת מראה (מצלמה קדמית / מצלמת רשת מולך)</label>
+  <label><input type="checkbox" id="beep"> צפצוף כשמגיעים לאמצע</label>
+</details>
+<details id="diagBox">
+  <summary>נתוני אבחון (אם ההעתקה לא עבדה – העתק מכאן)</summary>
+  <textarea id="diagText" readonly></textarea>
+</details>
+
+<script type="module">
+const VERSION = "0.3";
+const $ = id => document.getElementById(id);
+const statusEl = $('status'), arrowEl = $('arrow'), msgEl = $('msg'), poseEl = $('pose');
+const errors = [];
+function setStatus(t){ statusEl.textContent = `גרסה ${VERSION} · ${t}`; }
+function logErr(e){ errors.push(String(e && e.stack || e)); console.error(e); }
+
+// ---------- settings ----------
+const settings = { boxMM: 30, tol: 2, yawTol: 15, depthCm: 0, mirror: true, beep: true };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('tefillinSettings') || '{}')); } catch(e){}
+if (settings.yawTol < 10) settings.yawTol = 15; // v0.2 default was 5
+function saveSettings(){ try{ localStorage.setItem('tefillinSettings', JSON.stringify(settings)); }catch(e){} }
+for (const k of ['boxMM','tol','yawTol','depthCm']){ $(k).value = settings[k]; $(k).onchange = e => { const v = parseFloat(e.target.value); if (!isNaN(v)) settings[k] = v; saveSettings(); }; }
+for (const k of ['mirror','beep']){ $(k).checked = settings[k]; $(k).onchange = e => { settings[k] = e.target.checked; saveSettings(); }; }
+
+// ---------- load face model ----------
+let landmarker = null;
+async function loadModel(){
+  setStatus('טוען את מודל זיהוי הפנים...');
+  let FaceLandmarker, FilesetResolver;
+  try {
+    ({ FaceLandmarker, FilesetResolver } = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"));
+  } catch(e){ logErr(e); throw new Error('לא הצלחתי לטעון את ספריית הזיהוי (cdn.jsdelivr.net). ייתכן שהסינון חוסם.'); }
+  try {
+    const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" },
+      runningMode: "VIDEO", numFaces: 1, outputFacialTransformationMatrixes: true
+    });
+  } catch(e){ logErr(e); throw new Error('לא הצלחתי לטעון את קובץ המודל (storage.googleapis.com). ייתכן שהסינון חוסם.'); }
+}
+
+// ---------- camera ----------
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+let stream = null, W = 640, H = 480;
+const full = document.createElement('canvas');
+const fctx = full.getContext('2d', { willReadFrequently: true });
+async function startCamera(deviceId){
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const v = deviceId ? { deviceId:{exact:deviceId}, width:{ideal:1280}, height:{ideal:720} }
+                     : { facingMode:'user', width:{ideal:1280}, height:{ideal:720} };
+  stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:v });
+  video.srcObject = stream;
+  await video.play();
+  W = video.videoWidth; H = video.videoHeight;
+  $('cv').width = W; $('cv').height = H; full.width = W; full.height = H;
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const sel = $('camSel');
+    if (devs.length > 1){
+      sel.innerHTML = devs.map((d,i) => `<option value="${d.deviceId}">${d.label || 'מצלמה ' + (i+1)}</option>`).join('');
+      const cur = stream.getVideoTracks()[0].getSettings().deviceId; if (cur) sel.value = cur;
+      sel.style.display = '';
+      sel.onchange = () => startCamera(sel.value).catch(logErr);
+    }
+  } catch(e){ logErr(e); }
+}
+
+// ---------- audio ----------
+let audioCtx = null;
+function beep(freq=880, ms=120){
+  if (!settings.beep || !audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.frequency.value = freq; g.gain.value = 0.15;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + ms/1000);
+}
+
+// ---------- 3D symmetry plane of the face ----------
+// midline landmarks, top to bottom
+const MID_IDX = [10,151,9,8,168,6,197,195,5,4,1,0,17,152];
+function solve3(A, v){ // Cramer's rule
+  const det = m => m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+  const D = det(A); if (Math.abs(D) < 1e-9) return null;
+  return [0,1,2].map(c => det(A.map((row,r) => row.map((x,k) => k===c ? v[r] : x))) / D);
+}
+// plane: x = a*y + c*z + b   (pixel units; z scaled like x)
+function fitFace(lm){
+  const pts = MID_IDX.map(i => ({ x: lm[i].x*W, y: lm[i].y*H, z: lm[i].z*W }));
+  let Syy=0,Syz=0,Sy=0,Szz=0,Sz=0,n=pts.length,Sxy=0,Sxz=0,Sx=0;
+  for (const p of pts){ Syy+=p.y*p.y; Syz+=p.y*p.z; Sy+=p.y; Szz+=p.z*p.z; Sz+=p.z; Sxy+=p.x*p.y; Sxz+=p.x*p.z; Sx+=p.x; }
+  const sol = solve3([[Syy,Syz,Sy],[Syz,Szz,Sz],[Sy,Sz,n]], [Sxy,Sxz,Sx]);
+  if (!sol) return null;
+  const [a, c, b] = sol;
+  const L = { x: lm[234].x*W, y: lm[234].y*H }, R = { x: lm[454].x*W, y: lm[454].y*H };
+  const faceW = Math.hypot(R.x-L.x, R.y-L.y);
+  let res = 0; for (const p of pts) res += Math.abs(p.x - (a*p.y + c*p.z + b)); res /= n;
+  return { a, b, c, faceW, pts, top: pts[0], res };
+}
+const planeX = (F, y, z) => F.a*y + F.c*z + F.b;
+function headPose(res){
+  const M = res && res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
+  if (!M || !M.data) return null;
+  const m = M.data, d = 180/Math.PI;
+  return { yaw: Math.atan2(m[8], m[10])*d, pitch: Math.atan2(m[9], m[10])*d };
+}
+
+// ---------- box detection (full resolution, inside a region above the forehead) ----------
+let roi = null; // { x0, y0, w, h, g: Float32Array }
+function grabROI(x0, y0, x1, y1){
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
+  x1 = Math.min(W, Math.ceil(x1));  y1 = Math.min(H, Math.ceil(y1));
+  const w = x1 - x0, h = y1 - y0; if (w < 10 || h < 10) return null;
+  const d = fctx.getImageData(x0, y0, w, h).data;
+  const g = new Float32Array(w*h);
+  for (let i=0, j=0; i<g.length; i++, j+=4) g[i] = 0.299*d[j] + 0.587*d[j+1] + 0.114*d[j+2];
+  return { x0, y0, w, h, g };
+}
+const gv = (x, y) => { const xi = Math.min(roi.w-1, Math.max(0, Math.round(x - roi.x0))), yi = Math.min(roi.h-1, Math.max(0, Math.round(y - roi.y0))); return roi.g[yi*roi.w + xi]; };
+
+let seedU = null; // manual column offset from the plane, in face widths (null = automatic)
+function detectBox(F, zBox){
+  const fw = F.faceW, topY = F.top.y;
+  const colX = y => planeX(F, y, zBox) + (seedU || 0)*fw;
+  const yA = topY - 1.1*fw, yB = topY + 0.05*fw;
+  const xc = colX(topY - 0.5*fw);
+  fctx.drawImage(video, 0, 0, W, H);
+  roi = grabROI(xc - 0.55*fw, yA, xc + 0.55*fw, yB);
+  if (!roi) return { fail: 'out' };
+  const y0 = roi.y0, y1 = roi.y0 + roi.h - 1;
+  // vertical profile along the symmetry line
+  const prof = [];
+  for (let y = y0; y <= y1; y++){ const x = colX(y); let s = 0; for (let k=-2; k<=2; k++) s += gv(x+k, y); prof.push(s/5); }
+  let mn = Infinity, mx = -Infinity; for (const v of prof){ if (v<mn) mn=v; if (v>mx) mx=v; }
+  if (mx - mn < 40) return { fail: 'contrast', mn, mx };
+  const thr = mn + 0.45*(mx - mn);
+  const run = Math.max(4, Math.round(0.06*fw));
+  let yTop = null;
+  for (let i = 0; i < prof.length - run; i++){
+    if (prof[i] < thr){ let ok = true; for (let k=1; k<run; k++) if (prof[i+k] >= thr){ ok = false; break; } if (ok){ yTop = y0 + i; break; } }
+  }
+  if (yTop === null) return { fail: 'notop', thr };
+  if (yTop <= y0 + 1) return { fail: yA < 0 ? 'cut' : 'darkbg', thr };
+  // horizontal edges on rows in the upper part of the box (above the hair)
+  const maxR = 0.4*fw, Ls = [], Rs = [];
+  for (let f = 0.04; f <= 0.121; f += 0.0133){
+    const y = Math.round(yTop + f*fw), x0 = colX(y);
+    if (gv(x0, y) >= thr) continue;
+    let L = null, R = null;
+    for (let x = x0; x > x0 - maxR; x--){ const g1 = gv(x-1, y), g0 = gv(x, y); if (g1 >= thr){ L = (x-1) + (g1 - thr)/Math.max(1e-3, g1 - g0); break; } }
+    for (let x = x0; x < x0 + maxR; x++){ const g1 = gv(x+1, y), g0 = gv(x, y); if (g1 >= thr){ R = (x+1) - (g1 - thr)/Math.max(1e-3, g1 - g0); break; } }
+    if (L !== null && R !== null){ Ls.push(L); Rs.push(R); }
+  }
+  if (Ls.length < 3) return { fail: 'edges', thr, yTop };
+  const med = a => { const s=[...a].sort((p,q)=>p-q); return s[s.length>>1]; };
+  const L = med(Ls), R = med(Rs), w = R - L;
+  if (w < 0.1*fw || w > 0.36*fw) return { fail: 'width', thr, yTop, w: w/fw };
+  return { L, R, w, cx: (L+R)/2, cy: yTop + w/2, yTop, thr, rows: Ls.length };
+}
+
+// ---------- state ----------
+let F = null, Ftime = 0, pose = null, calibMode = false;
+let hist = [], jumpCount = 0, ema = null, okState = false, lastOkBeep = 0, lastDet = null;
+const ring = []; let frames = 0, fpsT = performance.now(), fps = 0;
+
+// ---------- taps (manual fallback) ----------
+$('cv').addEventListener('pointerdown', e => {
+  if (!calibMode || !F) return;
+  const r = e.target.getBoundingClientRect();
+  let x = (e.clientX - r.left) / r.width * W; const y = (e.clientY - r.top) / r.height * H;
+  if (settings.mirror) x = W - x;
+  seedU = (x - planeX(F, y, F.top.z)) / F.faceW;
+  calibMode = false; hist = []; ema = null; msgEl.textContent = '';
+});
+$('calibBtn').onclick = () => { calibMode = true; arrowEl.textContent=''; msgEl.style.color='#fff'; msgEl.textContent = 'גע במסך באמצע הבית'; };
+$('autoBtn').onclick = () => { seedU = null; calibMode = false; hist = []; ema = null; };
+
+// ---------- main loop ----------
+const ctx = $('cv').getContext('2d');
+let lastVideoTime = -1;
+function loop(){
+  requestAnimationFrame(loop);
+  if (!landmarker || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const now = performance.now();
+  frames++; if (now - fpsT > 1000){ fps = frames*1000/(now-fpsT); frames=0; fpsT=now; }
+  let res = null;
+  try { res = landmarker.detectForVideo(video, now); } catch(e){ logErr(e); }
+  const face = res && res.faceLandmarks && res.faceLandmarks[0];
+  if (face){ const f = fitFace(face); if (f){ F = f; Ftime = now; } pose = headPose(res); }
+  else if (now - Ftime > 800){ F = null; pose = null; }
+
+  let det = null, poseOk = false, zBox = null, mm = null;
+  if (F){
+    zBox = F.top.z - settings.depthCm * F.faceW / 14;   // face width ≈ 14 cm
+    poseOk = !pose || (Math.abs(pose.yaw) <= settings.yawTol && Math.abs(pose.pitch) <= 25);
+    if (face) det = detectBox(F, zBox);
+    lastDet = det;
+  }
+  if (pose){ poseEl.textContent = `סיבוב ראש: ${pose.yaw.toFixed(1)}° (מותר ${settings.yawTol}°)`; poseEl.style.color = poseOk ? '#8f8' : '#ffb000'; }
+  else poseEl.textContent = '';
+
+  // outlier protection: a sudden jump is accepted only if it persists 5 frames
+  let box = null;
+  if (det && !det.fail){
+    const prev = hist.length ? hist[hist.length-1] : null;
+    if (prev && Math.abs(det.cx - prev.cx) > 0.3*det.w && jumpCount < 5){ jumpCount++; box = prev; }
+    else { jumpCount = 0; hist.push(det); if (hist.length > 5) hist.shift(); box = det; }
+  } else { jumpCount = 0; }
+
+  if (box && F && poseOk && face){
+    const cosY = 1/Math.sqrt(1 + F.c*F.c);
+    const d = (box.cx - planeX(F, box.cy, zBox)) / Math.sqrt(1 + F.a*F.a + F.c*F.c);
+    const raw = d * cosY / box.w * settings.boxMM;
+    ema = ema === null ? raw : ema*0.6 + raw*0.4;
+    mm = ema;
+  } else ema = null;
+
+  // ---- draw ----
+  const dX = x => settings.mirror ? W - x : x;
+  ctx.save();
+  if (settings.mirror){ ctx.translate(W,0); ctx.scale(-1,1); }
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+  const lw = Math.max(2, W/320);
+  if (F){
+    ctx.strokeStyle = face ? '#ff2a2a' : 'rgba(255,42,42,0.5)'; ctx.lineWidth = lw*1.5;
+    ctx.beginPath();
+    ctx.moveTo(dX(planeX(F, 0, zBox)), 0);                       // above the forehead: plane at the box depth
+    ctx.lineTo(dX(planeX(F, F.top.y, zBox)), F.top.y);
+    for (const p of F.pts) ctx.lineTo(dX(planeX(F, p.y, p.z)), p.y); // on the face: plane at each point's depth
+    const last = F.pts[F.pts.length-1];
+    ctx.lineTo(dX(planeX(F, H, last.z)), H);
+    ctx.stroke();
+  }
+  if (box){
+    ctx.strokeStyle = '#2aa8ff'; ctx.lineWidth = lw;
+    ctx.strokeRect(Math.min(dX(box.L), dX(box.R)), box.yTop, box.w, box.w);
+    ctx.beginPath(); ctx.moveTo(dX(box.cx), box.yTop - box.w*0.4); ctx.lineTo(dX(box.cx), box.yTop + box.w*1.4); ctx.stroke();
+  }
+
+  // ---- guidance ----
+  const failMsg = { contrast: 'לא מזהה את הבית – צריך רקע בהיר מאחורי הראש, או "סימון ידני"',
+                    notop: 'לא מזהה את הבית – בדוק שהוא בתמונה, או "סימון ידני"',
+                    darkbg: 'הרקע מעל הראש כהה מדי – נסה רקע בהיר או "סימון ידני"',
+                    cut: 'החלק העליון של הראש יוצא מהתמונה – הנמך את הראש או הגבה את המצלמה',
+                    edges: 'לא מוצא את קצוות הבית – נסה "סימון ידני"',
+                    width: 'לא מוצא את קצוות הבית – נסה "סימון ידני"', out: 'הראש מחוץ לתמונה' };
+  if (calibMode){ arrowEl.textContent=''; }
+  else if (!F){ arrowEl.textContent=''; msgEl.style.color='#fff'; msgEl.textContent = 'הפנים לא מזוהות – הסתכל למצלמה'; okState=false; }
+  else if (!poseOk){ arrowEl.textContent=''; msgEl.style.color='#ffb000'; msgEl.textContent = 'הסתכל יותר ישר למצלמה'; okState=false; }
+  else if (!box){ arrowEl.textContent=''; msgEl.style.color='#ffb000'; msgEl.textContent = det && det.fail ? failMsg[det.fail] : ''; okState=false; }
+  else if (mm !== null){
+    const tol = settings.tol;
+    if (!okState && Math.abs(mm) < tol){ okState = true; if (now - lastOkBeep > 1500){ beep(); lastOkBeep = now; } }
+    else if (okState && Math.abs(mm) > tol*1.5) okState = false;
+    if (okState){
+      arrowEl.style.color = '#2bd65a'; arrowEl.textContent = '✔';
+      msgEl.style.color = '#2bd65a'; msgEl.textContent = `עצור – באמצע (${Math.abs(mm).toFixed(1)} מ"מ)`;
+    } else {
+      const corrRaw = -Math.sign(mm);
+      const corrDisp = settings.mirror ? -corrRaw : corrRaw;
+      arrowEl.style.color = '#ff2a2a'; arrowEl.textContent = corrDisp > 0 ? '→' : '←';
+      const hand = mm < 0 ? 'שמאל' : 'ימין';   // raw image-left = person's right side
+      msgEl.style.color = '#fff'; msgEl.textContent = `הזז לכיוון יד ${hand} · ${Math.abs(mm).toFixed(1)} מ"מ`;
+    }
+  }
+
+  ring.push({ t: Math.round(now), f: face?1:0, yaw: pose?+pose.yaw.toFixed(1):null, c: F?+F.c.toFixed(3):null, res: F?+F.res.toFixed(1):null,
+              fw: F?Math.round(F.faceW):null, fail: det && det.fail || null, thr: det && det.thr ? Math.round(det.thr) : null,
+              yTop: box?Math.round(box.yTop):null, L: box?+box.L.toFixed(1):null, R: box?+box.R.toFixed(1):null,
+              mm: mm!==null?+mm.toFixed(2):null, ok: okState?1:0, seed: seedU!==null?+seedU.toFixed(3):null });
+  if (ring.length > 300) ring.shift();
+}
+
+// ---------- diagnostics ----------
+function report(){
+  const mms = ring.filter(r=>r.mm!==null).map(r=>r.mm);
+  const fails = {}; ring.forEach(r => { if (r.fail) fails[r.fail] = (fails[r.fail]||0) + 1; });
+  return {
+    version: VERSION, time: new Date().toISOString(), ua: navigator.userAgent,
+    video: { W, H, fps: +fps.toFixed(1) }, settings, seedU,
+    summary: { frames: ring.length, faceRate: +(ring.filter(r=>r.f).length/Math.max(1,ring.length)).toFixed(2),
+               measured: mms.length, mmMin: mms.length?Math.min(...mms):null, mmMax: mms.length?Math.max(...mms):null, fails },
+    errors: errors.slice(-10), last60: ring.slice(-60)
+  };
+}
+window.__tf = { report, ring, msg: () => (arrowEl.textContent||'') + ' ' + msgEl.textContent };
+$('diagBtn').onclick = async () => {
+  const txt = JSON.stringify(report());
+  $('diagText').value = txt; $('diagBox').open = true;
+  try { await navigator.clipboard.writeText(txt); setStatus('נתוני האבחון הועתקו – הדבק אותם בשיחה.'); }
+  catch(e){ setStatus('ההעתקה האוטומטית לא עבדה – העתק מהתיבה למטה.'); }
+};
+
+// ---------- start ----------
+$('startBtn').onclick = async () => {
+  $('startBtn').disabled = true;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!landmarker) await loadModel();
+    setStatus('פותח מצלמה...');
+    await startCamera();
+    $('calibBtn').disabled = false; $('autoBtn').disabled = false;
+    setStatus(`פועל (${W}×${H}). הבית מזוהה אוטומטית.`);
+    requestAnimationFrame(loop);
+  } catch(e){
+    logErr(e); setStatus('שגיאה: ' + (e.message || e)); $('startBtn').disabled = false;
+  }
+};
+window.addEventListener('error', e => logErr(e.error || e.message));
+</script>
+</body>
+</html>

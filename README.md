@@ -16,11 +16,17 @@ https://github.com/sgbmzm/bein-einecha/releases/latest/download/bein-einecha.apk
 דרוש אנדרואיד 5.0 ומעלה. הזיהוי האוטומטי דורש מכשיר חדש יחסית; במכשיר ישן או חלש מוצג קו קבוע.
 לאפליקציה אין הרשאת אינטרנט, רק הרשאת מצלמה.
 
+## תיעוד
+
+כל הדיונים, הניסויים, ההחלטות והמצב הנוכחי: [docs/project-notes.md](docs/project-notes.md)
+
 ## מבנה
 
 ```
 web/                 אפליקציית הרשת (index.html, sw.js, manifest, icons)
 android/             אפליקציית אנדרואיד – WebView שמגיש את web/ מתוך ה-APK
+experiments/tefillin-center/  ניסוי: זיהוי בית התפילין ומדידת הסטייה במ"מ (לא חלק מהאפליקציה)
+docs/project-notes.md  תיעוד הפרויקט
 scripts/fetch-libs.sh  מוריד את MediaPipe ואת המודל אל web/lib ו-web/models
 .github/workflows/build.yml  בונה בכל עדכון: GitHub Pages + APK + Release
 ```
